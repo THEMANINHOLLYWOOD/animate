@@ -35,6 +35,7 @@ import type { BrandKit } from "@/lib/brand";
 import { isXStatus, xStatusId, type XVideoRef } from "@/lib/xvideo";
 import { aspectFor, fitFrames, probeVideo, sampleFrames, type VideoRef } from "@/lib/videoref";
 import { cantDecode, extOf, type FontInfo, fontNote, gifInfo, lengthHint, loadFontFiles, type Opened, openArchive, psdComposite, rtfText, sizedSvg, sniff, soundsLikeVoice, soundtrackNote, TEXT_CAP, type Track, trackFacts, voiceNote } from "@/lib/intake";
+import { type EyeDelivery, type EyeOnce, type EyeReply, eyeNonce, listenForEye, withoutEye } from "@/lib/eye";
 import {
   adoptFilm,
   adoptStoredFilms,
@@ -671,6 +672,14 @@ export default function Studio() {
   const libraryLoaded = useRef(false);
   // A film asked for by the address (/?film=<id>, e.g. coming back from the editor), selected once the library loads.
   const wantFilm = useRef<string | null>(null);
+  // The library's first read has landed (a film made before it would be overwritten by it).
+  const [listed, setListed] = useState(false);
+  // The Eye hand-off (lib/eye.ts): whether this page said it's ready and took a delivery; the delivery
+  // being taken, with how to answer once its build has started; and a tick that starts it.
+  const eyeOnce = useRef<EyeOnce>({ ready: false, taken: false });
+  const eyeTake = useRef<(d: EyeDelivery) => Promise<EyeReply>>(async () => ({ refused: "busy" }));
+  const eyeGo = useRef<((filmId: string | null) => void) | null>(null);
+  const [eyeTick, setEyeTick] = useState(0);
   // Films deleted in this page: a run that finishes later must not bring them back.
   const deleted = useRef(new Set<string>());
   const runsRef = useRef(runs);
@@ -762,6 +771,7 @@ export default function Studio() {
       // A fresher mark may be one too (a reload mid-build): the sweeps below settle it once it goes stale.
       list = settleBuilds(list, nowMs(), liveRun, isSignedIn ? undefined : guestBeat).filter((p) => !deleted.current.has(p.id));
       setProjects([...EXAMPLES, ...list]);
+      setListed(true);
       const want = wantFilm.current;
       const has = (id: string) => isExample(id) || list.some((p) => p.id === id);
       if (want && has(want)) {
@@ -1267,9 +1277,11 @@ export default function Studio() {
   // Anything can be dropped. Each file is read for what it is (by its bytes, not its name) and becomes
   // what a film can use of it: pictures, a video, text for the model, the soundtrack, a typeface. A
   // document gives its text and pictures, a zip its files; what can't be used is named, with what to drop instead.
+  // Resolves to how many attachments it made (videos included).
   const addFiles = useCallback(async (list: FileList | File[]) => {
     const added: Attached[] = [];
     const told: string[] = [];
+    let videosAdded = 0;
     const take = async (file: File, depth = 0, ref = false): Promise<void> => {
       const fail = (why: string) => void told.push(`“${file.name}” ${why}.`);
       const s = sniff(new Uint8Array(await file.slice(0, 4096).arrayBuffer()), file.name, file.type);
@@ -1280,6 +1292,7 @@ export default function Studio() {
         try {
           const info = await probeVideo(blobUrl);
           setVideos((v) => [...v, { id: uid(), source: "file", name: file.name, blobUrl, ...info, status: "Ready" }]);
+          videosAdded++;
         } catch {
           URL.revokeObjectURL(blobUrl);
           fail(cantDecode(s));
@@ -1370,6 +1383,7 @@ export default function Studio() {
     // One music track and one voiceover: a new one takes the place of the one attached before.
     setFiles((f) => [...f.filter((x) => !(x.kind === "audio" && added.some((n) => n.kind === "audio" && !!n.voice === !!x.voice))), ...added]);
     if (told.length) setError(told.join(" "));
+    return added.length + videosAdded;
   }, []);
 
   const removeFile = (id: string) =>
@@ -1817,7 +1831,8 @@ export default function Studio() {
   // ── stage 2: animate ──
   // `from`: a film whose build stopped, picked up at its checkpoint's first unfinished stage with what the
   // finished ones made. Nothing is read from the composer then: it may hold the next film's brief.
-  async function generate(from?: Project) {
+  // `started` hears the film's id as soon as its build begins (before anything is awaited).
+  async function generate(from?: Project, started?: (id: string) => void) {
     const plan = from ? planOf(from) : null;
     if (from ? !plan || plan.stage === "sound" || !!from.building : !prompt.trim() && !files.length && !videos.length) return;
     const editing = !plan && mode === "edit" && !project.builtin;
@@ -1830,6 +1845,7 @@ export default function Studio() {
     const workingTitle = briefShown.split(/\s+/).slice(0, 6).join(" ").replace(/[,:;.!?]+$/, "") + (briefShown.split(/\s+/).length > 6 ? "…" : "");
     // A new film gets its id and a placeholder tile right away, so it shows up in the library while it builds.
     const id = editing || plan ? target.id : uid();
+    started?.(id);
     const R = startRun(id, editing ? "edit" : "new", briefShown.slice(0, 60));
     const startedAt = nowMs();
     if (plan) {
@@ -2884,6 +2900,41 @@ export default function Studio() {
   }, [notice]);
 
   const canAsk = !!prompt.trim() || files.length > 0 || videos.length > 0;
+
+  // ── Eye hands over media and a brief (/?from=eye#eye=<nonce>, see lib/eye.ts) ──
+  // The files are taken as a drop on the composer is, the brief goes in the box, and the film is built
+  // at once, as if Animate were pressed (no brief: a video is recreated, other files get the usual default).
+  useEffect(() => {
+    eyeTake.current = async ({ brief, files: given }) => {
+      // A composer already holding something of the user's isn't added to.
+      if (prompt.trim() || files.length || videos.length || brands.length || reading.length || taking || enhanced) return { refused: "busy" };
+      // (What couldn't be read is named in the Studio, as for a drop.)
+      if (given.length && !(await addFiles(given))) return { refused: "no-files" };
+      return new Promise<EyeReply>((resolve) => {
+        setMode("new");
+        setPrompt(brief);
+        eyeGo.current = (filmId) => resolve(filmId ? { filmId } : { refused: "error" });
+        setEyeTick((n) => n + 1);
+      });
+    };
+  });
+  // Built in the render that holds the files and the brief.
+  useEffect(() => {
+    const go = eyeGo.current;
+    if (!go) return;
+    eyeGo.current = null;
+    let filmId: string | null = null;
+    void generate(undefined, (id) => (filmId = id));
+    go(filmId);
+  }, [eyeTick]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Ready once the composer can take files and a film made now would stay: the account and the library
+  // are read (the film goes to the right one) and the fonts are loaded (as the Animate button waits for).
+  useEffect(() => {
+    if (!isLoaded || !fonts || !listed) return;
+    const nonce = eyeNonce(location.href);
+    if (!nonce) return;
+    return listenForEye(window, nonce, (d) => eyeTake.current(d), eyeOnce.current, () => window.history.replaceState(null, "", withoutEye(location.href)));
+  }, [isLoaded, fonts, listed]);
 
   // Your films first (favorites on top), then the examples. With no favorites left the filter can't apply
   // (its toggle is hidden then), so the whole library shows.

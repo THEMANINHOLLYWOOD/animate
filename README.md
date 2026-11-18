@@ -30,6 +30,16 @@ Signed-in films live in a private Blob store under `users/<id>/` (`src/lib/store
 records, and each film's images, sound, fonts and exported videos. The library is read through an
 index, so only films that changed are fetched (`cloudLibrary` in `src/lib/library.ts`).
 
+**From Eye.** The Eye Chrome extension can hand the Studio media from any page and a brief
+(`src/lib/eye.ts`). It opens `/?from=eye#eye=<nonce>`; once the account, library and fonts are
+loaded the page posts `{type:'animate:ready', v:1}`, and takes the first
+`{type:'eye:animate', v:1, nonce, brief, files}` posted to its own window, from its own origin,
+with the address's nonce. The files go through the same intake as a drop, the brief goes in the
+box, and the film builds at once (no brief works as it does in the composer: a video is
+recreated). The page answers `{type:'animate:accepted', v:1, filmId}` or
+`{type:'animate:refused', v:1, reason}` (`no-files`, `too-big`, `busy`, `error`), then tidies
+the address. Guests can build too, so a hand-off is never refused for `sign-in` today.
+
 ## Where things are
 
 | Path | What |
