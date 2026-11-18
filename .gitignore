@@ -52,3 +52,4 @@ node_modules/
 dist/
 * [2-9].*
 * [2-9]
+compare/

@@ -8,13 +8,17 @@ Live: https://animate.inchipala.com
 
 ## How it works
 
-1. **Director** (`/api/generate`, stage `direct`) turns the brief into a treatment. It first picks
-   a register (hype, explainer or story); hype films are written as a shot list on a beat grid.
+1. **Director** (`/api/generate`, stage `direct`) writes a short plan. The brief decides: the
+   plan does what it says and fills only the gaps. The default form is one continuous take (one
+   world, one camera, no cuts); a film is cut like an edit (hype) only when the brief asks for
+   that by name or a hype style is picked.
 2. **Animator** (stage `animate`) writes the film as one function,
    `scene(ctx, W, H, t, T, p, lib, assets)`: a pure function of time, drawn with the kit in
-   `src/lib/kit.ts` and the effects in `src/lib/fx.ts`.
-3. **Review** (`/api/critique`) looks at stills of the film and the animator fixes the worst
-   problems, up to two rounds.
+   `src/lib/kit.ts` and the effects in `src/lib/fx.ts`. It sees the instructions and the
+   reference scene for its kind of film only (`animatorPrompt` in `src/lib/prompt.ts`).
+3. **Review** (`/api/critique`) holds stills of the film against the brief and the image it came
+   with. Only real defects are fixed, once, as edits to the scene (`src/lib/patch.ts`); the film
+   is looked at again and a fix that made it worse is dropped.
 4. **Sound** (`/api/audio-plan`, `/api/audio`) plans and generates effects, voice and music, or
    uses the track you attached.
 

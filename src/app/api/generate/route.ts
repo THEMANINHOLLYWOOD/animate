@@ -3,7 +3,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { anthropicClient, MODEL, modelError } from "@/lib/anthropic";
 import { clip, errorResponse, meterStage, over } from "@/lib/limits";
 import { styleById, styleNote } from "@/lib/styles";
-import { DIRECTOR_PROMPT, RECREATE_ANIMATOR, RECREATE_DIRECTOR, SYSTEM_PROMPT } from "@/lib/prompt";
+import { animatorPrompt, DIRECTOR_PROMPT, isHype, RECREATE_ANIMATOR, RECREATE_DIRECTOR } from "@/lib/prompt";
 import type { BrandKit } from "@/lib/brand";
 
 export const maxDuration = 300;
@@ -30,6 +30,7 @@ type Body = {
   notes?: string; // extra instructions for the animator (e.g. elements drawn as separate layers)
   style?: string; // an animation style id from src/lib/styles.ts
   critique?: string; // problems found by the review of rendered stills
+  whole?: boolean; // a change must come back as the whole scene (its edits didn't apply)
   continuation?: string; // text produced so far by a run the time limit cut off
   // A retry after a run that was still thinking at the limit. "none" is low effort plus an
   // instruction to start writing at once (thinking can't be turned off on this model), so text
@@ -113,6 +114,7 @@ function readBody(raw: unknown): Body | string {
     notes: clip(b.notes, CAP.notes) || undefined,
     style: styleById(b.style)?.id,
     critique: clip(b.critique, CAP.critique) || undefined,
+    whole: b.whole === true || undefined,
     continuation: clip(b.continuation, CAP.continuation) || undefined,
     effortCap: b.effortCap === "none" || b.effortCap === "low" || b.effortCap === "medium" || b.effortCap === "high" ? b.effortCap : undefined,
   };
@@ -152,24 +154,29 @@ function transient(e: unknown) {
 
 const EFFORTS = ["low", "medium", "high"] as const;
 
-// The director plans at high effort. The animator's effort fits the limit: thinking that runs past
+// The director's plan is short and literal (the brief decides), so it is written at medium effort:
+// at high it thought for three minutes before its first word (measured on a 15 s film). A recreation
+// breakdown runs high where the limit allows. The animator's effort fits the limit: thinking that runs past
 // it is lost and the part starts over lighter (measured on the 5-minute limit: medium effort on a
 // 15 s film thinks past it), while cut-off text is simply continued. So on a short limit the
 // animator runs medium (low for films over 12 s) and a recreation breakdown medium; with a limit
-// of 10 minutes or more (ANIMATE_FUNCTION_SECONDS) everything runs high. Repairs and review fixes
-// start from existing code and get at least medium. effortCap lowers any of these for a retry
-// after a run that was still thinking when the limit came.
+// of 10 minutes or more (ANIMATE_FUNCTION_SECONDS) everything runs high. A repair of a scene that
+// throws gets at least medium. A review fix is a few named, small edits and runs low: at medium it
+// thought for longer than the film took to write (2:48 against 2:17, measured). effortCap lowers any
+// of these for a retry after a run that was still thinking when the limit came.
 function stageEffort(body: Body): "low" | "medium" | "high" {
   const base =
     body.stage === "direct"
-      ? body.recreate && LIMIT_MS < 600_000
-        ? "medium"
-        : "high"
-      : body.error || body.critique
+      ? body.recreate && LIMIT_MS >= 600_000
+        ? "high"
+        : "medium"
+      : body.error
         ? animatorEffort(body.duration) === "low"
           ? "medium"
           : animatorEffort(body.duration)
-        : animatorEffort(body.duration);
+        : body.critique && !body.whole
+          ? "low"
+          : animatorEffort(body.duration);
   const cap = body.effortCap === "none" ? "low" : body.effortCap && EFFORTS.includes(body.effortCap) ? body.effortCap : "high";
   return EFFORTS[Math.min(EFFORTS.indexOf(base), EFFORTS.indexOf(cap))];
 }
@@ -218,7 +225,10 @@ export async function POST(req: Request) {
   const assetNames: string[] = [];
   for (const f of body.files ?? []) {
     if (f.kind === "image") {
-      content.push({ type: "text", text: `Image "${f.name}" (${f.asset ? "available as an asset to draw" : "reference only: inform the style, do not draw it"}):` });
+      content.push({
+        type: "text",
+        text: `Image "${f.name}" (${f.asset ? "attached by the user. If it shows the thing itself (a chart, a slide, a screen, a layout), it is the film's subject and look, to be rebuilt as shapes and type; it can also be drawn, as an asset" : "reference only: inform the style, do not draw it"}):`,
+      });
       content.push({ type: "image", source: { type: "base64", media_type: f.mediaType as "image/png", data: f.data } });
       if (f.asset) assetNames.push(f.name);
     } else if (f.kind === "pdf") {
@@ -246,21 +256,28 @@ export async function POST(req: Request) {
     if (body.recreate) content.push({ type: "text", text: RECREATE_DIRECTOR });
     else if (styleById(body.style)) content.push({ type: "text", text: styleNote(styleById(body.style)!) });
   } else {
-    system = SYSTEM_PROMPT;
-    const treatment = body.treatment ? `\n\nTreatment:\n${body.treatment}` : "";
+    const picked = styleById(body.style);
+    system = animatorPrompt({
+      hype: !body.recreate && isHype({ treatment: body.treatment, style: picked?.guidance, code: body.previousCode }),
+      explainer: /\*\*Register\*\*[^\n]*\bEXPLAINER\b/.test(body.treatment ?? "") || /\bThis is an explainer\b/.test(body.prompt),
+    });
+    const treatment = body.treatment ? `\n\nThe director's plan:\n${body.treatment}` : "";
+    // A change comes back as edits to the scene (seconds, and nothing else can drift); the whole scene
+    // only when its edits didn't apply.
+    const how = body.whole ? "Reply with the whole scene in a js code block." : "Reply with edits (the <edit> format).";
     if (body.previousCode) {
       content.push({
         type: "text",
         text: `${spec}${treatment}\n\nCurrent scene:\n\`\`\`js\n${body.previousCode}\n\`\`\`\n\n${
           body.error
-            ? `This scene throws at runtime: ${body.error}\nFix it while keeping the design.`
+            ? `This scene throws at runtime: ${body.error}\nFix it while keeping the design. ${how}`
             : body.critique
-              ? `A motion director reviewed stills of this scene and found these problems:\n${body.critique}\n\nFix each one precisely (the element, the time, the change). Keep everything else exactly as it is: same concept, same copy, same timing elsewhere.`
-            : `${body.history?.length ? `Conversation so far:\n${body.history.map((m) => `${m.role === "user" ? "User" : "animate"}: ${m.text}`).join("\n")}\n\n` : ""}Revise the scene: ${body.prompt}\nKeep everything the request doesn't ask to change.`
+              ? `A motion director reviewed stills of this scene and found these problems:\n${body.critique}\n\nFix each one precisely (the element, the time, the change), by the smallest change that fixes it: move, resize, retime or remove; never add new elements, effects or copy. Keep everything else exactly as it is: same concept, same copy, same timing elsewhere. ${how}`
+            : `${body.history?.length ? `Conversation so far:\n${body.history.map((m) => `${m.role === "user" ? "User" : "animate"}: ${m.text}`).join("\n")}\n\n` : ""}Revise the scene: ${body.prompt}\nKeep everything the request doesn't ask to change. ${body.whole ? how : "Reply with edits (the <edit> format), or with the whole scene if the request rewrites most of it."}`
         }`,
       });
     } else {
-      content.push({ type: "text", text: `${spec}\n\nOriginal brief:\n${body.prompt}${treatment}\n\nBuild this film.` });
+      content.push({ type: "text", text: `${spec}\n\nThe brief (it decides):\n${body.prompt}${treatment}\n\nBuild this film.` });
     }
     if (body.brands?.length) content.push({ type: "text", text: brandNotes(body.brands) });
     if (body.recreate) content.push({ type: "text", text: RECREATE_ANIMATOR });

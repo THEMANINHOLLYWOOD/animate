@@ -153,6 +153,52 @@ export function contactSheets(scene: SceneFn, fonts: Fonts, W: number, H: number
   });
   return made.map(({ sheet }) => sheet.toDataURL("image/jpeg", 0.8).split(",")[1]);
 }
+// How a frame is drawn for export. With motion blur, the shutter stays open for the first half of the
+// frame: moments across it are drawn and averaged, so anything travelling fast leaves a smear the length
+// of its move (what a film camera records) and reads as smooth instead of stepping. Sampling forward
+// from the frame's own time keeps a hard cut on a frame boundary hard. How many moments depends on how
+// much the picture changes while the shutter is open: a still frame is drawn once more and left alone,
+// an ordinary move gets `samples`, and fast travel up to 16, so its smear doesn't break into ghosts.
+export function blurred(r: Renderer, canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D, samples: number, fps: number, fonts: Fonts) {
+  const base = Math.max(1, Math.min(16, Math.round(samples)));
+  if (base === 1) return (scene: SceneFn, t: number, T: number, assets: Assets) => r.draw(scene, t, T, assets);
+  const sub = document.createElement("canvas");
+  sub.width = canvas.width;
+  sub.height = canvas.height;
+  const subR = new Renderer(sub.getContext("2d", { alpha: false })!, canvas.width, canvas.height, fonts);
+  // A thumbnail of the frame, to measure how far the picture moves across the shutter.
+  const small = document.createElement("canvas");
+  small.width = 64;
+  small.height = Math.max(1, Math.round((64 * canvas.height) / canvas.width));
+  const sg = small.getContext("2d", { willReadFrequently: true })!;
+  const thumb = (from: HTMLCanvasElement) => {
+    sg.drawImage(from, 0, 0, small.width, small.height);
+    return sg.getImageData(0, 0, small.width, small.height).data;
+  };
+  const shutter = 0.5 / fps;
+  return (scene: SceneFn, t: number, T: number, assets: Assets) => {
+    r.draw(scene, t, T, assets);
+    if (t + shutter > T) return;
+    const a = thumb(canvas);
+    subR.draw(scene, t + shutter, T, assets);
+    const b = thumb(sub);
+    let change = 0;
+    for (let i = 0; i < a.length; i += 4) change += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    change /= (a.length / 4) * 765;
+    if (change < 0.002) return;
+    const n = change > 0.03 ? 16 : Math.max(base, Math.min(16, Math.round(change * 400)));
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    for (let k = 1; k < n; k++) {
+      subR.draw(scene, t + (shutter * k) / n, T, assets);
+      // A running mean: the k-th moment is mixed in at 1/(k+1).
+      ctx.globalAlpha = 1 / (k + 1);
+      ctx.drawImage(sub, 0, 0);
+    }
+    ctx.restore();
+  };
+}
+
 export async function exportVideo(opts: {
   scene: SceneFn;
   fonts: Fonts;
@@ -168,6 +214,7 @@ export async function exportVideo(opts: {
   bitsPerPixel?: number; // bitrate per pixel per frame (default 0.18; previews use less)
   sliceMs?: number; // hand the page back after this much drawing (default: every 6 frames)
   realtimeFallback?: boolean; // false: throw NotSupportedError instead of recording in real time when H.264 can't be encoded
+  motionBlur?: number; // moments averaged into each frame (1 or unset: none). Fast travel smears like film instead of stepping.
 }): Promise<{ blob: Blob; ext: string; audioIncluded: boolean }> {
   const { scene, fonts, assets, W, H, T, fps, onProgress, signal, audio, captions, sliceMs } = opts;
   const canvas = document.createElement("canvas");
@@ -176,6 +223,7 @@ export async function exportVideo(opts: {
   const ctx = canvas.getContext("2d", { alpha: false })!;
   const r = new Renderer(ctx, W, H, fonts);
   const frames = Math.round(T * fps);
+  const drawFrame = blurred(r, canvas, ctx, opts.motionBlur ?? 1, fps, fonts);
 
   const codec = await pickCodec(W, H, fps, opts.bitsPerPixel);
   if (!codec && opts.realtimeFallback === false) throw new DOMException("This browser can't encode H.264 video", "NotSupportedError");
@@ -219,7 +267,7 @@ export async function exportVideo(opts: {
     for (let i = 0; i < frames; i++) {
       if (signal?.aborted) throw new DOMException("Export cancelled", "AbortError");
       if (failure) throw failure;
-      r.draw(scene, i / fps, T, assets);
+      drawFrame(scene, i / fps, T, assets);
       if (captions?.length) {
         const cue = cueAt(captions, i / fps);
         if (cue) drawCaption(ctx, W, H, cue.text, fonts.sans);

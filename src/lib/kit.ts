@@ -121,6 +121,34 @@ export function makeKit(W: number, H: number, fonts: Fonts) {
     return ks[ks.length - 1][1];
   }
 
+  // A smooth path through keyframes: like keys, but the value keeps its speed through each middle key
+  // instead of stopping on it (a camera that travels, not one that goes stop, go, stop). It starts and
+  // ends at rest, rests wherever two neighbouring keys are equal, and never overshoots a key.
+  function glide(p: number, ks: [number, any][]) {
+    const n = ks.length;
+    if (p <= ks[0][0] || n === 1) return ks[0][1];
+    if (p >= ks[n - 1][0]) return ks[n - 1][1];
+    let i = 0;
+    while (i < n - 2 && p > ks[i + 1][0]) i++;
+    const h = (j: number) => ks[j + 1][0] - ks[j][0] || 1e-9;
+    const one = (get: (j: number) => number) => {
+      const d = (j: number) => (get(j + 1) - get(j)) / h(j);
+      // The speed at key j: none at either end or where the value turns round, else a weighted
+      // harmonic mean of the slopes either side (Fritsch-Carlson, which is what keeps it from overshooting).
+      const m = (j: number) => {
+        if (j === 0 || j === n - 1) return 0;
+        const a = d(j - 1), b = d(j);
+        if (a * b <= 0) return 0;
+        const w1 = 2 * h(j) + h(j - 1), w2 = h(j) + 2 * h(j - 1);
+        return (w1 + w2) / (w1 / a + w2 / b);
+      };
+      const H = h(i), s = (p - ks[i][0]) / H, s2 = s * s, s3 = s2 * s;
+      return (2 * s3 - 3 * s2 + 1) * get(i) + (s3 - 2 * s2 + s) * H * m(i) + (-2 * s3 + 3 * s2) * get(i + 1) + (s3 - s2) * H * m(i + 1);
+    };
+    const v0 = ks[0][1];
+    return Array.isArray(v0) ? v0.map((_: number, c: number) => one((j) => ks[j][1][c])) : one((j) => ks[j][1]);
+  }
+
   function mix(a: string, b: string, t: number) {
     const A = hexToRgb(a);
     const B = hexToRgb(b);
@@ -488,7 +516,9 @@ export function makeKit(W: number, H: number, fonts: Fonts) {
     ctx.translate(cx, cy);
     ctx.rotate(((o.rot ?? 0) * Math.PI) / 180);
     ctx.scale(o.zoom ?? 1, o.zoom ?? 1);
-    ctx.translate(-cx + (o.x ?? 0), -cy + (o.y ?? 0));
+    // at: the point of the drawing held at the frame centre (a camera looking at it).
+    if (o.at) ctx.translate(-o.at[0], -o.at[1]);
+    else ctx.translate(-cx + (o.x ?? 0), -cy + (o.y ?? 0));
     draw();
     ctx.restore();
   }
@@ -546,6 +576,7 @@ export function makeKit(W: number, H: number, fonts: Fonts) {
     seg,
     win,
     keys,
+    glide,
     mix,
     rand,
     pulse,

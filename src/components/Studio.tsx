@@ -72,6 +72,7 @@ import {
 import { spacePresses } from "@/lib/keys";
 import { prunePreviews } from "@/lib/preview";
 import { canContinue, lostNote, planOf, planText, progressOf, type Resume, REVIEW_ROUNDS, type Stage, STAGES } from "@/lib/resume";
+import { changedScene, sceneIn } from "@/lib/patch";
 
 type Render = { pathname: string; fps: number; w: number; h: number; duration: number; size: number; createdAt: number; shareId?: string };
 
@@ -432,9 +433,7 @@ function imagePayload(img: HTMLImageElement, type: string, maxBytes = Infinity) 
 function parseScene(text: string) {
   const title = text.match(/<title>([\s\S]*?)<\/title>/)?.[1]?.trim();
   const note = text.match(/<note>([\s\S]*?)<\/note>/)?.[1]?.trim();
-  const blocks = [...text.matchAll(/```(?:js|javascript)?\s*\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const code = blocks.sort((a, b) => b.length - a.length)[0];
-  return { title, note, code };
+  return { title, note, code: sceneIn(text) };
 }
 
 // A readable reason for a failed API response: the server's own JSON error when it sent one, else
@@ -621,6 +620,9 @@ export default function Studio() {
   const triedLinks = useRef(new Set<string>());
   const [projectImgs, setProjectImgs] = useState<Record<string, HTMLImageElement>>({});
   const [fps, setFps] = useState(30);
+  // Motion blur in the export: on unless switched off. A film cut on a beat (an edit) is left crisp
+  // unless it's asked for, since its flashes and glitches are single frames by design.
+  const [blur, setBlur] = useState<boolean | null>(null);
   const [fonts, setFonts] = useState<Fonts | null>(null);
   const [playing, setPlaying] = useState(true);
   const [clock] = useState(makeClock);
@@ -1618,7 +1620,7 @@ export default function Studio() {
     look: { brands: BrandKit[]; style?: string } = { brands, style: style || undefined },
   ) {
     const researching = !film.recreate && (look.brands.length > 0 || linksIn(brief).length > 0);
-    R.phase(film.recreate ? "Breaking the video down shot by shot" : researching ? "Researching the company" : "Writing the creative treatment");
+    R.phase(film.recreate ? "Breaking the video down shot by shot" : researching ? "Researching the company" : "Planning the film");
     let writing = !researching;
     return runStage(
       {
@@ -1636,7 +1638,7 @@ export default function Studio() {
       (s) => {
         if (!writing && s.trim()) {
           writing = true;
-          R.phase("Writing the creative treatment");
+          R.phase("Planning the film");
         }
         R.stream(s);
       },
@@ -1992,6 +1994,15 @@ export default function Studio() {
           return `Syntax error: ${(e as Error).message}`;
         }
       };
+      // A change to a scene that exists (a repair, a review fix, a revision) comes back as edits to it,
+      // applied here; when they don't fit the scene, it's asked for once more as the whole scene.
+      const change = async (payload: Record<string, unknown>, current: string) => {
+        const text = await runStage(payload, R.signal, onText, R.think, resumed);
+        const got = changedScene(text, current);
+        if (got.code) return { ...parseScene(text), code: got.code };
+        if (got.edits) R.note("The edits didn't fit the scene; asking for it whole");
+        return parseScene(await runStage({ ...payload, whole: true }, R.signal, onText, R.think, resumed));
+      };
       const prev = editing ? target : null;
       // A working draft continued: its code, and the doc it's in (its elements, or one the editor made since).
       const draftCode = plan?.draft ? sceneCodeOf(target) || target.code : undefined;
@@ -2047,7 +2058,7 @@ export default function Studio() {
       if (plan?.draft) reply = { title: target.title, note: plan.note, code: draftCode ?? "" };
       else {
         R.phase(editing ? "Revising the animation" : elementsPlan ? "Drawing what's left by code" : "Animating the scene");
-        const first = parseScene(await runStage(base, R.signal, onText, R.think, resumed));
+        const first = editing && base.previousCode ? await change(base, base.previousCode) : parseScene(await runStage(base, R.signal, onText, R.think, resumed));
         if (!first.code) throw new Error("No scene came back. Try rephrasing the brief.");
         reply = { ...first, code: first.code };
 
@@ -2056,7 +2067,7 @@ export default function Studio() {
         if (problem) {
           R.note(problem);
           R.phase("Fixing a runtime error");
-          const fixed = parseScene(await runStage({ ...base, previousCode: reply.code, error: problem, files: [] }, R.signal, onText, R.think, resumed));
+          const fixed = await change({ ...base, previousCode: reply.code, error: problem, files: [] }, reply.code);
           if (fixed.code) reply = { ...reply, code: fixed.code };
         }
         const runs = !problem || !check(reply.code);
@@ -2069,13 +2080,21 @@ export default function Studio() {
         }
       }
 
-      // The film is checked against its own frames: score the stills, fix the worst problems, up to two rounds
-      // (a build continued takes up the rounds it hadn't finished).
+      // The film is checked against its own frames, the brief and the image it came with. Only real defects
+      // are fixed (taste is noted, never acted on), once, by edits; then it's looked at again, and a fix that
+      // made it worse is dropped. (A build continued takes up the rounds it hadn't finished.)
       if (!editing) {
         const sceneOf = (code: string) => {
           const doc = docFor(code);
           return doc ? docScene(doc) : compileScene(code);
         };
+        // The brief's own images (not a reference video's frames), for the review to hold the frames against.
+        const refs = (payloadFiles as { kind: string; name: string; mediaType?: string; data?: string; asset?: boolean }[])
+          .filter((f) => f.kind === "image" && f.asset && f.data && f.data.length < 1_200_000)
+          .slice(0, 2)
+          .map((f) => ({ name: f.name, mediaType: f.mediaType, data: f.data }));
+        // The version before the fix, and how it was judged.
+        let before: { code: string; total: number; defects: number } | null = null;
         for (let round = (plan?.rounds ?? 0) + 1; round <= REVIEW_ROUNDS; round++) {
           R.phase(round === 1 ? "Looking at its own frames" : "Looking again");
           const n = Math.min(24, Math.max(8, Math.round(film.duration)));
@@ -2086,7 +2105,7 @@ export default function Studio() {
           const cr = await fetch("/api/critique", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ images: [{ name: "Contact sheet (in order)", data: sheet }, { name: "Phone-width strip", data: phone }], treatment, duration: film.duration, aspect: film.aspect }),
+            body: JSON.stringify({ images: [{ name: "Contact sheet (in order)", data: sheet }, { name: "Phone-width strip", data: phone }], refs, brief, treatment, duration: film.duration, aspect: film.aspect }),
             signal: R.signal,
           });
           const cj = await jsonOf(cr).catch((e) => ({ error: (e as Error).message, failed: true }));
@@ -2099,32 +2118,33 @@ export default function Studio() {
           }
           const scores = cj.scores as Record<string, number>;
           R.note(`Scores · ${Object.entries(scores).map(([k, v]) => `${k} ${v}`).join(" · ")}`);
-          const worst = (cj.problems as { t: number; issue: string; fix: string }[]).slice(0, 3);
-          const low = Math.min(...Object.entries(scores).filter(([k]) => k !== "sound").map(([, v]) => v));
-          if (low >= 8 || !worst.length) {
+          const defects = (cj.problems as { t: number; kind?: string; issue: string; fix: string }[]).filter((p) => p.kind !== "polish").slice(0, 3);
+          const total = Object.values(scores).reduce((a, v) => a + v, 0);
+          if (before && (defects.length > before.defects || total <= before.total - 3)) {
+            R.note("The fix didn't make it better; keeping the version before it");
+            reply = { ...reply, code: before.code };
+            saveDraft(reply.code, REVIEW_ROUNDS);
+            break;
+          }
+          if (!defects.length || round === REVIEW_ROUNDS) {
+            defects.forEach((p) => R.note(`${p.t.toFixed(1)}s · ${p.issue}`));
             R.note(String(cj.verdict));
             checkpoint({ rounds: REVIEW_ROUNDS });
             break;
           }
-          worst.forEach((p) => R.note(`${p.t.toFixed(1)}s · ${p.issue}`));
-          R.phase(`Fixing the ${worst.length} worst problem${worst.length > 1 ? "s" : ""}`);
+          defects.forEach((p) => R.note(`${p.t.toFixed(1)}s · ${p.issue}`));
+          R.phase(`Fixing ${defects.length === 1 ? "one thing" : `${defects.length} things`}`);
           try {
-            const fixed = parseScene(
-              await runStage(
-                { ...base, previousCode: reply.code, critique: worst.map((p) => `- at ${p.t.toFixed(1)}s: ${p.issue} → ${p.fix}`).join("\n"), files: [] },
-                R.signal,
-                onText,
-                R.think,
-                resumed,
-              ),
-            );
-            if (fixed.code && !check(fixed.code)) {
+            const fixed = await change({ ...base, previousCode: reply.code, critique: defects.map((p) => `- at ${p.t.toFixed(1)}s: ${p.issue} → ${p.fix}`).join("\n"), files: [] }, reply.code);
+            if (fixed.code && fixed.code !== reply.code && !check(fixed.code)) {
+              before = { code: reply.code, total, defects: defects.length };
               reply = { ...reply, code: fixed.code };
               // The fixed version is the draft now, and this round is behind it.
               saveDraft(reply.code, round);
             } else {
               R.note("The fix didn't pass the frame check; keeping the previous version");
-              checkpoint({ rounds: round });
+              checkpoint({ rounds: REVIEW_ROUNDS });
+              break;
             }
           } catch (e) {
             if (isStop(e, R.signal) || outOfCredits((e as Error).message)) throw e;
@@ -2665,6 +2685,7 @@ export default function Studio() {
     }
   };
 
+  const blurOn = blur ?? !/\.(beats|shot)\(/.test(sceneCodeOf(project) || project.code || "");
   // ── export (+ save to library) ──
   async function doExport() {
     if (!compiled.fn || !fonts) return;
@@ -2680,6 +2701,7 @@ export default function Studio() {
         H,
         T: project.duration,
         fps,
+        motionBlur: blurOn ? 6 : 1,
         audio: mix,
         captions: burnCaptions ? cues : undefined,
         onProgress: (k) => setExporting({ label: "Rendering", k }),
@@ -3378,7 +3400,7 @@ export default function Studio() {
                     </button>
                   )}
                   {!enhanced && (
-                    <button onClick={enhance} disabled={!canAsk} title="Expand your brief into a full creative treatment you can edit">
+                    <button onClick={enhance} disabled={!canAsk} title="Turn your brief into a short plan you can edit before it is animated">
                       ✦ Enhance my brief
                     </button>
                   )}
@@ -3498,6 +3520,16 @@ export default function Studio() {
                   {f} fps
                 </option>
               ))}
+            </select>
+            <select
+              className="pill-select"
+              value={blurOn ? "on" : "off"}
+              onChange={(e) => setBlur(e.target.value === "on")}
+              aria-label="Motion blur"
+              title="Motion blur makes fast moves read as smooth, the way a film camera records them. The export takes a few times longer."
+            >
+              <option value="on">Motion blur</option>
+              <option value="off">No blur</option>
             </select>
             <span className="film-links">
               <button
